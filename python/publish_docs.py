@@ -26,18 +26,16 @@ Preview screenshots are uploaded as pre-release assets on the fork repo —
 they are NOT committed to the docs-integrator repository.
 
 Usage:
-    python scripts/publish_docs.py [options]
+    python python/publish_docs.py [options]
 
 Optional:
-    --docs-repo PATH        Path to local clone of the docs-integrator fork
-                            (default: ../docs-integrator relative to this workspace)
     --artifacts-dir PATH    Path to pipeline artifacts directory (default: ./artifacts)
-    --fork OWNER/REPO       Fork repo slug (inferred from git remote 'origin' if omitted)
-    --upstream OWNER/REPO   Upstream repo for the PR (default: wso2/docs-integrator)
-    --base-branch BRANCH    PR target branch (default: dev)
     --category CATEGORY     Connector category — required if not in the built-in map
+    --no-pr                 Push the branch but skip creating a pull request
     --no-preview            Skip Playwright preview screenshots
     --dry-run               Print planned actions without making any changes
+
+Defaults for repo paths and GitHub identifiers are read from .env (see .env.example).
 
 Prerequisites:
     - gh CLI authenticated (gh auth login)
@@ -49,6 +47,7 @@ Prerequisites:
 
 import argparse
 import datetime
+import os
 import re
 import signal
 import subprocess
@@ -57,7 +56,14 @@ import time
 import urllib.request
 from pathlib import Path
 
-# ── Connector → category mapping ─────────────────────────────────────────────
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).parent.parent / ".env")
+
+# Path to the connector name file written by the Ballerina pipeline at startup
+CONNECTOR_NAME_FILE = Path("artifacts/run-log/connector-name.txt")
+
+# ── Connector → category mapping ──────────────────────────────────────────────
 
 CATEGORY_MAP: dict[str, str] = {
     # Database
@@ -165,17 +171,21 @@ CATEGORY_MAP: dict[str, str] = {
 
 AVAILABLE_CATEGORIES = sorted(set(CATEGORY_MAP.values()))
 
-DEFAULT_UPSTREAM = "wso2/docs-integrator"
-DEFAULT_BASE_BRANCH = "dev"
+DEFAULT_UPSTREAM = os.environ.get("DOCS_INTEGRATOR_UPSTREAM", "wso2/docs-integrator")
+DEFAULT_BASE_BRANCH = os.environ.get("DOCS_INTEGRATOR_BASE_BRANCH", "dev")
 PREVIEW_PORT = 3333
 VIEWPORT_WIDTH = 1440
 VIEWPORT_HEIGHT = 900
 
-# Default docs-integrator path: sibling directory of connector-docs-automations/
-# Layout: <workspace>/connector-docs-automations/scripts/publish_docs.py
+# Default docs-integrator path: env var, then sibling of this workspace
+# Layout: <workspace>/connector-docs-automations/python/publish_docs.py
 #         <workspace>/docs-integrator/
 _WORKSPACE_ROOT = Path(__file__).resolve().parent.parent.parent
-DEFAULT_DOCS_REPO = _WORKSPACE_ROOT / "docs-integrator"
+_env_docs_repo = os.environ.get("DOCS_INTEGRATOR_REPO")
+DEFAULT_DOCS_REPO = (
+    Path(_env_docs_repo) if _env_docs_repo
+    else _WORKSPACE_ROOT / "docs-integrator"
+)
 
 
 # ── Logging helpers ───────────────────────────────────────────────────────────
@@ -208,7 +218,7 @@ def run(cmd: list[str], cwd: Path | None = None, check: bool = True) -> str:
     return result.stdout.strip()
 
 
-# ── Step 1: Read pipeline artifacts ──────────────────────────────────────────
+# ── Step 1: Read pipeline artifacts ───────────────────────────────────────────
 
 def find_latest_doc(artifacts_dir: Path) -> tuple[Path, str]:
     """Return path and content of the most recently modified workflow doc."""
@@ -227,16 +237,40 @@ def extract_connector_info(content: str) -> tuple[str, str, str]:
     """
     Extract connector display name, slug, and primary operation name from the doc.
     Returns (display_name, slug, operation_name).
+
+    Priority for slug: connector-name.txt written by Ballerina pipeline (authoritative).
+    Priority for display_name: H1 title → "## Adding the X connector" heading → title-case slug.
     """
-    # H1: "# MySQL Connector Example"
+    # Priority 1: slug from connector-name.txt (authoritative)
+    slug_from_file: str | None = None
+    if CONNECTOR_NAME_FILE.exists():
+        raw = CONNECTOR_NAME_FILE.read_text(encoding="utf-8").strip()
+        if raw:
+            slug_from_file = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")
+            info(f"Connector slug from file: {slug_from_file}")
+
+    # display_name: parse from doc (H1 → H2 heading → title-case slug)
     m = re.match(r"^#\s+(.+?)\s+Connector\s+Example", content.strip(), re.IGNORECASE)
-    if not m:
-        fail(
-            "Could not parse connector name from the H1 title.\n"
-            "Expected format: '# [ConnectorName] Connector Example'"
+    if m:
+        display_name = m.group(1).strip()
+    else:
+        m2 = re.search(
+            r"^##\s+Adding the\s+(.+?)\s+connector\b",
+            content,
+            re.MULTILINE | re.IGNORECASE,
         )
-    display_name = m.group(1).strip()
-    slug = re.sub(r"[^a-z0-9]+", "-", display_name.lower()).strip("-")
+        if m2:
+            display_name = m2.group(1).strip()
+        elif slug_from_file:
+            display_name = slug_from_file.replace("-", " ").title()
+        else:
+            fail(
+                "Could not determine connector display name from file, H1 title, or headings.\n"
+                "Ensure connector-name.txt exists in artifacts/run-log/ or the doc contains\n"
+                "'# [ConnectorName] Connector Example' or '## Adding the [ConnectorName] connector'."
+            )
+
+    slug = slug_from_file or re.sub(r"[^a-z0-9]+", "-", display_name.lower()).strip("-")
 
     # Last "## Configuring the X Y Operation" heading
     ops = re.findall(
@@ -324,7 +358,7 @@ def detect_category(connector_slug: str, category_arg: str | None) -> str:
     )
 
 
-# ── Step 4: Sync dev + create branch ─────────────────────────────────────────
+# ── Step 4: Sync dev + create branch ──────────────────────────────────────────
 
 def sync_and_branch(
     docs_repo: Path,
@@ -747,11 +781,11 @@ def parse_args() -> argparse.Namespace:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
-            "  python scripts/publish_docs.py\n"
-            "  python scripts/publish_docs.py --dry-run\n"
-            "  python scripts/publish_docs.py --test --no-preview\n"
-            "  python scripts/publish_docs.py --category messaging --no-preview\n"
-            "  python scripts/publish_docs.py --docs-repo ~/repos/docs-integrator\n"
+            "  python python/publish_docs.py\n"
+            "  python python/publish_docs.py --dry-run\n"
+            "  python python/publish_docs.py --test --no-preview\n"
+            "  python python/publish_docs.py --category messaging --no-preview\n"
+            "  python python/publish_docs.py --docs-repo ~/repos/docs-integrator\n"
         ),
     )
     parser.add_argument(
@@ -771,10 +805,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--fork",
+        default=os.environ.get("DOCS_INTEGRATOR_FORK"),
         metavar="OWNER/REPO",
         help=(
             "Fork repo slug, e.g. your-org/docs-integrator "
-            "(inferred from git remote 'origin' if omitted)"
+            "(default: DOCS_INTEGRATOR_FORK env var; inferred from git remote 'origin' if unset)"
         ),
     )
     parser.add_argument(
@@ -798,6 +833,11 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--no-pr",
+        action="store_true",
+        help="Push the branch but skip creating a pull request",
+    )
+    parser.add_argument(
         "--no-preview",
         action="store_true",
         help="Skip Playwright preview screenshots",
@@ -819,36 +859,49 @@ def main() -> None:
     upstream = args.upstream
     fork = None  # resolved below after docs_repo is validated
     if args.dry_run:
-        print("=" * 60)
+        print("=" * 79)
         print("DRY RUN — no changes will be made")
-        print("=" * 60)
+        print("=" * 79)
 
-    # ── 1. Read artifacts ────────────────────────────────────────
+    # ── 1. Read artifacts ─────────────────────────────────────────────────────
     source_doc_path, doc_content = find_latest_doc(artifacts_dir)
     connector_name, connector_slug, operation_name = extract_connector_info(doc_content)
     screenshot_files = find_screenshots(artifacts_dir)
 
-    # ── 2. Validate docs repo ────────────────────────────────────
+    # ── 2. Validate docs repo ─────────────────────────────────────────────────
     validate_docs_repo(docs_repo)
     fork = args.fork or infer_fork(docs_repo)
     info(f"Fork: {fork}  |  Upstream: {upstream}  |  Base branch: {args.base_branch}")
 
-    # ── 3. Detect category ───────────────────────────────────────
+    # ── 3. Detect category ────────────────────────────────────────────────────
     category = detect_category(connector_slug, args.category)
 
-    # ── 4. Sync dev + create branch ──────────────────────────────
+    # ── 4. Sync dev + create branch ───────────────────────────────────────────
     branch_name = f"docs/add-{connector_slug}-connector-example-documentation"
     info(f"Branch: {branch_name}")
     sync_and_branch(docs_repo, branch_name, args.dry_run,
                     upstream_slug=upstream)
 
-    # ── 5–8. Place example.md, copy screenshots, update sidebar ──
+    # ── 5–8. Place example.md, copy screenshots, update sidebar ───────────────
     run_claude_code_placement(
         docs_repo, category, connector_slug, connector_name,
         source_doc_path, screenshot_files, args.dry_run,
     )
 
-    # ── 9. Preview screenshots (not committed to docs repo) ───────
+    # ── 9. Commit + push ──────────────────────────────────────────────────────
+    commit_and_push(docs_repo, connector_name, branch_name, args.dry_run)
+
+    if args.no_pr:
+        print()
+        print("=" * 79)
+        if args.dry_run:
+            print("Dry run complete. Remove --dry-run to execute.")
+        else:
+            print(f"Branch pushed: {branch_name}  (--no-pr: skipped PR creation)")
+        print("=" * 79)
+        return
+
+    # ── 10. Preview screenshots (not committed to docs repo) ──────────────────
     preview_urls: list[str] = []
     if not args.no_preview:
         preview_files = take_preview_screenshots(
@@ -859,10 +912,7 @@ def main() -> None:
                 preview_files, connector_name, connector_slug, branch_name, fork
             )
 
-    # ── 10. Commit + push ────────────────────────────────────────
-    commit_and_push(docs_repo, connector_name, branch_name, args.dry_run)
-
-    # ── 11. Create PR ────────────────────────────────────────────
+    # ── 11. Create PR ─────────────────────────────────────────────────────────
     pr_body = build_pr_body(
         connector_name, operation_name, category, connector_slug, preview_urls
     )
@@ -872,12 +922,12 @@ def main() -> None:
     )
 
     print()
-    print("=" * 60)
+    print("=" * 79)
     if args.dry_run:
         print("Dry run complete. Remove --dry-run to execute.")
     else:
         print(f"Done!  PR: {pr_url}")
-    print("=" * 60)
+    print("=" * 79)
 
 
 if __name__ == "__main__":
